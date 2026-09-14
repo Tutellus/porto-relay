@@ -6,7 +6,9 @@ use alloy::{
     primitives::{BlockNumber, U256},
     rpc::types::TransactionReceipt,
 };
-pub use api::{BundleHistoryEntry, LockLiquidityInput, OnrampContactInfo, StorageApi};
+pub use api::{
+    BundleHistoryEntry, CallSubmission, LockLiquidityInput, OnrampContactInfo, StorageApi,
+};
 use chrono::{DateTime, Utc};
 
 mod memory;
@@ -104,6 +106,22 @@ impl StorageApi for RelayStorage {
         tx_ids: &[TxId],
     ) -> api::Result<Vec<Option<(ChainId, TransactionStatus)>>> {
         self.inner.read_transaction_statuses(tx_ids).await
+    }
+
+    async fn read_submission_fingerprint(&self, bundle: BundleId) -> api::Result<Option<B256>> {
+        self.inner.read_submission_fingerprint(bundle).await
+    }
+
+    async fn check_submission(&self, bundle: BundleId, fingerprint: B256) -> api::Result<bool> {
+        self.inner.check_submission(bundle, fingerprint).await
+    }
+
+    async fn admit_submission(
+        &self,
+        fingerprint: B256,
+        submission: CallSubmission<'_>,
+    ) -> api::Result<bool> {
+        self.inner.admit_submission(fingerprint, submission).await
     }
 
     async fn add_bundle_tx(&self, bundle: BundleId, tx: TxId) -> api::Result<()> {

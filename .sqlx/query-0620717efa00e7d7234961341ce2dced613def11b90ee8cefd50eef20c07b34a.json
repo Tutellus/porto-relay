@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO call_submissions (bundle_id, fingerprint) VALUES ($1, $2) ON CONFLICT (bundle_id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0620717efa00e7d7234961341ce2dced613def11b90ee8cefd50eef20c07b34a"
+}

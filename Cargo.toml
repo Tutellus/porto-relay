@@ -94,6 +94,7 @@ derive_more = { version = "2", features = ["debug"] }
 bytes = "1"
 metrics-derive = "0.1"
 sqlx = { version = "0.8.5", features = [
+    "tls-rustls-ring",
     "chrono",
     "postgres",
     "runtime-tokio",

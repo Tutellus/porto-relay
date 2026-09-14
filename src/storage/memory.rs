@@ -1,7 +1,7 @@
 //! Relay storage implementation in-memory. For testing only.
 
 use super::{
-    StorageApi,
+    CallSubmission, StorageApi,
     api::{BundleHistoryEntry, OnrampContactInfo, OnrampVerificationStatus, Result},
 };
 use crate::{
@@ -87,6 +87,8 @@ impl BundleWithStatusAndTime {
 /// [`StorageApi`] implementation in-memory. Used for testing
 #[derive(Debug, Default)]
 pub struct InMemoryStorage {
+    submission_lock: tokio::sync::Mutex<()>,
+    submissions: DashMap<BundleId, B256>,
     accounts: DashMap<Address, CreatableAccount>,
     pending_transactions: DashMap<TxId, PendingTransaction>,
     statuses: DashMap<TxId, (ChainId, TransactionStatus)>,
@@ -110,6 +112,18 @@ pub struct InMemoryStorage {
 }
 
 impl InMemoryStorage {
+    /// Called with the admission lock held so a reader cannot observe half an admission.
+    fn check_submission_locked(&self, bundle: BundleId, fingerprint: B256) -> Result<bool> {
+        match self.submissions.get(&bundle).map(|entry| *entry) {
+            Some(existing) if existing == fingerprint => Ok(true),
+            Some(_) => Err(StorageError::SubmissionConflict(bundle)),
+            None if self.bundles.get(&bundle).is_some_and(|txs| !txs.is_empty()) => {
+                Err(StorageError::LegacySubmission(bundle))
+            }
+            None => Ok(false),
+        }
+    }
+
     /// Helper to find a transaction by ID in queued or pending transactions
     fn find_transaction(&self, tx_id: TxId) -> Option<RelayTransaction> {
         // Check queued transactions
@@ -195,6 +209,39 @@ impl StorageApi for InMemoryStorage {
         tx_ids: &[TxId],
     ) -> Result<Vec<Option<(ChainId, TransactionStatus)>>> {
         Ok(tx_ids.iter().map(|tx_id| self.statuses.get(tx_id).as_deref().cloned()).collect())
+    }
+
+    async fn read_submission_fingerprint(&self, bundle: BundleId) -> Result<Option<B256>> {
+        Ok(self.submissions.get(&bundle).map(|entry| *entry))
+    }
+
+    async fn check_submission(&self, bundle: BundleId, fingerprint: B256) -> Result<bool> {
+        let _guard = self.submission_lock.lock().await;
+        self.check_submission_locked(bundle, fingerprint)
+    }
+
+    async fn admit_submission(
+        &self,
+        fingerprint: B256,
+        submission: CallSubmission<'_>,
+    ) -> Result<bool> {
+        let _guard = self.submission_lock.lock().await;
+        let bundle_id = submission.bundle_id();
+        if self.check_submission_locked(bundle_id, fingerprint)? {
+            return Ok(false);
+        }
+        // The in-memory backend has no fallible IO after admission and is used only for tests.
+        match submission {
+            CallSubmission::Single { tx, .. } => self.queue_transaction(tx).await?,
+            CallSubmission::Interop(bundle) => {
+                self.store_pending_bundle(bundle, BundleStatus::Init).await?
+            }
+        }
+        for tx in submission.transactions() {
+            self.add_bundle_tx(bundle_id, tx.id).await?;
+        }
+        self.submissions.insert(bundle_id, fingerprint);
+        Ok(true)
     }
 
     async fn add_bundle_tx(&self, bundle: BundleId, tx: TxId) -> Result<()> {

@@ -11,6 +11,12 @@ pub enum StorageError {
     /// The bundle does not exist.
     #[error("Bundle {0} does not exist")]
     BundleDoesNotExist(BundleId),
+    /// A quote bundle was already admitted with different signed request content.
+    #[error("Bundle {0} was already submitted with different request content")]
+    SubmissionConflict(BundleId),
+    /// Legacy bundles have no persisted identity to verify a replay.
+    #[error("Bundle {0} predates submission deduplication; query its existing calls status")]
+    LegacySubmission(BundleId),
     /// Can't lock liquidity.
     #[error("can't lock liquidity")]
     CantLockLiquidity,
@@ -25,9 +31,10 @@ pub enum StorageError {
 impl From<StorageError> for jsonrpsee::types::error::ErrorObject<'static> {
     fn from(err: StorageError) -> Self {
         match err {
-            StorageError::AccountDoesNotExist(..) | StorageError::BundleDoesNotExist(..) => {
-                invalid_params(err.to_string())
-            }
+            StorageError::AccountDoesNotExist(..)
+            | StorageError::BundleDoesNotExist(..)
+            | StorageError::SubmissionConflict(..)
+            | StorageError::LegacySubmission(..) => invalid_params(err.to_string()),
             StorageError::CantLockLiquidity => internal_rpc("can't lock liquidity"),
             StorageError::SerdeError(..) => internal_rpc("an internal error occurred"),
             StorageError::InternalError(..) => internal_rpc("an internal error occurred"),

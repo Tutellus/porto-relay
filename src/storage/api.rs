@@ -94,6 +94,43 @@ pub struct LockLiquidityInput {
     pub lock_amount: U256,
 }
 
+/// Initial durable work admitted by `wallet_sendPreparedCalls`.
+#[derive(Debug, Clone, Copy)]
+pub enum CallSubmission<'a> {
+    /// A single-chain transaction and its bundle.
+    Single {
+        /// Original quote bundle.
+        bundle_id: BundleId,
+        /// Work queued by the winning admission.
+        tx: &'a RelayTransaction,
+    },
+    /// A complete interop bundle, before any leg is dispatched.
+    Interop(&'a InteropBundle),
+}
+
+impl CallSubmission<'_> {
+    /// The idempotency scope is the original quote bundle.
+    pub fn bundle_id(&self) -> BundleId {
+        match self {
+            Self::Single { bundle_id, .. } => *bundle_id,
+            Self::Interop(bundle) => bundle.id,
+        }
+    }
+
+    /// Initial transaction associations; interop can legitimately have several.
+    pub fn transactions(&self) -> Vec<&RelayTransaction> {
+        match self {
+            Self::Single { tx, .. } => vec![tx],
+            Self::Interop(bundle) => bundle
+                .src_txs
+                .iter()
+                .chain(&bundle.dst_txs)
+                .chain(bundle.fee_payer_tx.iter())
+                .collect(),
+        }
+    }
+}
+
 /// Storage API.
 #[async_trait]
 pub trait StorageApi: Debug + Send + Sync {
@@ -136,6 +173,34 @@ pub trait StorageApi: Debug + Send + Sync {
         &self,
         tx_ids: &[TxId],
     ) -> Result<Vec<Option<(ChainId, TransactionStatus)>>>;
+
+    /// Reads the versioned request identity retained after work finishes.
+    async fn read_submission_fingerprint(&self, bundle: BundleId) -> Result<Option<B256>>;
+
+    /// Returns true only for an exact previously admitted request. Historical bundles without
+    /// an identity cannot safely be resubmitted; their existing status remains queryable.
+    async fn check_submission(&self, bundle: BundleId, fingerprint: B256) -> Result<bool> {
+        match self.read_submission_fingerprint(bundle).await? {
+            Some(existing) if existing == fingerprint => Ok(true),
+            Some(_) => Err(StorageError::SubmissionConflict(bundle)),
+            None if !self.get_bundle_transactions(bundle).await?.is_empty() => {
+                match self.read_submission_fingerprint(bundle).await? {
+                    Some(existing) if existing == fingerprint => Ok(true),
+                    Some(_) => Err(StorageError::SubmissionConflict(bundle)),
+                    None => Err(StorageError::LegacySubmission(bundle)),
+                }
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Atomically reserves the identity and persists associations plus initial work.
+    /// Returns true for the winner (which must notify the service), false for an exact replay.
+    async fn admit_submission(
+        &self,
+        fingerprint: B256,
+        submission: CallSubmission<'_>,
+    ) -> Result<bool>;
 
     /// Adds a transaction to a bundle.
     async fn add_bundle_tx(&self, bundle: BundleId, tx: TxId) -> Result<()>;

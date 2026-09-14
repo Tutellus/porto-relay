@@ -1,7 +1,7 @@
 //! Relay storage implementation using a PostgreSQL database.
 
 use super::{
-    StorageApi,
+    CallSubmission, StorageApi,
     api::{BundleHistoryEntry, OnrampContactInfo, OnrampVerificationStatus, Result},
 };
 
@@ -632,6 +632,75 @@ impl StorageApi for PgStorage {
 
         // Return results in the same order as input
         Ok(tx_ids.iter().map(|tx_id| map.get(tx_id).cloned()).collect())
+    }
+
+    async fn read_submission_fingerprint(&self, bundle: BundleId) -> Result<Option<B256>> {
+        let value: Option<Vec<u8>> = sqlx::query_scalar!(
+            "SELECT fingerprint FROM call_submissions WHERE bundle_id = $1",
+            bundle.as_slice(),
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(eyre::Error::from)?;
+        Ok(value.map(|value| B256::from_slice(&value)))
+    }
+
+    async fn admit_submission(
+        &self,
+        fingerprint: B256,
+        submission: CallSubmission<'_>,
+    ) -> Result<bool> {
+        let bundle_id = submission.bundle_id();
+        let mut db_tx = self.pool.begin().await.map_err(eyre::Error::from)?;
+        // A concurrent insert waits for the winner to commit or roll back. No work can be
+        // visible without its identity, and no identity can survive failed work persistence.
+        let inserted = sqlx::query!(
+            "INSERT INTO call_submissions (bundle_id, fingerprint) VALUES ($1, $2) ON CONFLICT (bundle_id) DO NOTHING", bundle_id.as_slice(), fingerprint.as_slice(),
+        )
+            .execute(&mut *db_tx).await.map_err(eyre::Error::from)?.rows_affected() == 1;
+        if !inserted {
+            let existing: Vec<u8> = sqlx::query_scalar!(
+                "SELECT fingerprint FROM call_submissions WHERE bundle_id = $1",
+                bundle_id.as_slice(),
+            )
+            .fetch_one(&mut *db_tx)
+            .await
+            .map_err(eyre::Error::from)?;
+            if existing.as_slice() != fingerprint.as_slice() {
+                return Err(StorageError::SubmissionConflict(bundle_id));
+            }
+            return Ok(false);
+        }
+        let legacy: bool = sqlx::query_scalar!(
+            "SELECT EXISTS (SELECT 1 FROM bundle_transactions WHERE bundle_id = $1) AS \"exists!\"",
+            bundle_id.as_slice(),
+        )
+        .fetch_one(&mut *db_tx)
+        .await
+        .map_err(eyre::Error::from)?;
+        if legacy {
+            return Err(StorageError::LegacySubmission(bundle_id));
+        }
+        for tx in submission.transactions() {
+            sqlx::query!(
+                "insert into bundle_transactions (bundle_id, tx_id) values ($1, $2)",
+                bundle_id.as_slice(),
+                tx.id.as_slice()
+            )
+            .execute(&mut *db_tx)
+            .await
+            .map_err(eyre::Error::from)?;
+        }
+        match submission {
+            CallSubmission::Single { tx, .. } => {
+                self.queue_transaction_with(tx, StoreTxData::Yes, &mut db_tx).await?
+            }
+            CallSubmission::Interop(bundle) => {
+                self.store_pending_bundle_with(bundle, BundleStatus::Init, &mut db_tx).await?
+            }
+        }
+        db_tx.commit().await.map_err(eyre::Error::from)?;
+        Ok(true)
     }
 
     #[instrument(skip(self))]

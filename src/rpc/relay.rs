@@ -10,7 +10,7 @@ use crate::{
     provider::ProviderExt,
     rpc::ExtraFeeInfo,
     signers::Eip712PayLoadSigner,
-    storage::BundleHistoryEntry,
+    storage::{BundleHistoryEntry, BundleStatus, BundleWithStatus, CallSubmission},
     transactions::{RelayTransactionKind, interop::InteropBundle},
     types::{
         Account, Asset, AssetDeficit, AssetDiffResponse, AssetDiffs, AssetMetadataWithPrice,
@@ -58,7 +58,7 @@ use jsonrpsee::{
 use opentelemetry::trace::SpanKind;
 use std::{cmp, collections::HashMap, sync::Arc, time::SystemTime};
 use tokio::try_join;
-use tracing::{Instrument, Level, debug, error, info, instrument, span, warn};
+use tracing::{Level, debug, error, info, instrument, span, warn};
 
 use crate::{
     chains::{Chain, Chains},
@@ -710,6 +710,38 @@ impl Relay {
         capabilities: SendPreparedCallsCapabilities,
         signature: Bytes,
     ) -> RpcResult<BundleId> {
+        let bundle_id = BundleId(*quotes.hash());
+        // Hash the full typed request, not only the quote's intent hash. Sorted object keys
+        // make this independent of map iteration/wire key order. Keep v1 encoding stable.
+        let mut identity =
+            serde_json::to_value(("relay.call-submission.v1", &quotes, &capabilities, &signature))
+                .map_err(StorageError::from)?;
+        identity.sort_all_objects();
+        let fingerprint = alloy::primitives::keccak256(
+            serde_json::to_vec(&identity).map_err(StorageError::from)?,
+        );
+        // Already admitted requests must not be revalidated against a later TTL, quote signer
+        // or account state. Matching the complete stored identity cannot admit new work.
+        if self.inner.storage.check_submission(bundle_id, fingerprint).await? {
+            return Ok(bundle_id);
+        }
+
+        let result =
+            self.send_new_intents(quotes, capabilities, signature, bundle_id, fingerprint).await;
+        if result.is_err() && self.inner.storage.check_submission(bundle_id, fingerprint).await? {
+            return Ok(bundle_id);
+        }
+        result
+    }
+
+    async fn send_new_intents(
+        &self,
+        quotes: SignedQuotes,
+        capabilities: SendPreparedCallsCapabilities,
+        signature: Bytes,
+        bundle_id: BundleId,
+        fingerprint: B256,
+    ) -> RpcResult<BundleId> {
         // if we do **not** get an error here, then the quote ttl must be in the past, which means
         // it is expired
         if SystemTime::now().duration_since(quotes.ty().ttl).is_ok() {
@@ -732,20 +764,19 @@ impl Relay {
             return Err(QuoteError::InvalidQuoteSignature.into());
         }
 
-        let bundle_id = BundleId(*quotes.hash());
-
         // Use multichain workflow if there's a merkle root OR a fee_payer quote
         if quotes.ty().multi_chain_root.is_none() && quotes.ty().fee_payer_quote.is_none() {
-            self.send_single_chain_intent(&quotes, capabilities, signature, bundle_id).await
+            self.send_single_chain_intent(&quotes, capabilities, signature, bundle_id, fingerprint)
+                .await
         } else {
-            self.send_multichain_intents(quotes, capabilities, signature, bundle_id).await
+            self.send_multichain_intents(quotes, capabilities, signature, bundle_id, fingerprint)
+                .await
         }
     }
 
     #[instrument(skip_all)]
     async fn prepare_tx(
         &self,
-        bundle_id: BundleId,
         mut quote: Quote,
         capabilities: SendPreparedCallsCapabilities,
         signature: Bytes,
@@ -848,10 +879,7 @@ impl Relay {
         // set our payment recipient
         quote.intent = quote.intent.with_payment_recipient(self.inner.fee_recipient);
 
-        let tx = RelayTransaction::new(quote, authorization_list, eip712_digest);
-        self.inner.storage.add_bundle_tx(bundle_id, tx.id).await?;
-
-        Ok(tx)
+        Ok(RelayTransaction::new(quote, authorization_list, eip712_digest))
     }
 
     /// Get keys from an account across multiple chains.
@@ -2305,11 +2333,11 @@ impl Relay {
         capabilities: SendPreparedCallsCapabilities,
         signature: Bytes,
         bundle_id: BundleId,
+        fingerprint: B256,
     ) -> RpcResult<BundleId> {
-        // send intent
+        // Prepare without writing associations: admission and work must commit together.
         let tx = self
             .prepare_tx(
-                bundle_id,
                 // safety: we know there is 1 element
                 quotes.ty().quotes.first().unwrap().clone(),
                 capabilities,
@@ -2326,13 +2354,18 @@ impl Relay {
             messaging.operation.type = "send",
             messaging.message.id = %tx.id
         );
-        self.inner
-            .chains
-            .ensure_chain(tx.chain_id())?
-            .transactions()
-            .send_transaction(tx)
-            .instrument(span)
-            .await?;
+        let chain = self.inner.chains.ensure_chain(tx.chain_id())?;
+        let service = chain.transactions();
+        if self
+            .inner
+            .storage
+            .admit_submission(fingerprint, CallSubmission::Single { bundle_id, tx: &tx })
+            .await?
+        {
+            // No await between the committed admission and synchronous service notification.
+            let _guard = span.enter();
+            service.send_transaction_no_queue(tx);
+        }
 
         Ok(bundle_id)
     }
@@ -2344,12 +2377,21 @@ impl Relay {
         capabilities: SendPreparedCallsCapabilities,
         signature: Bytes,
         bundle_id: BundleId,
+        fingerprint: B256,
     ) -> RpcResult<BundleId> {
         let bundle =
             self.create_interop_bundle(bundle_id, &mut quotes, &capabilities, signature).await?;
 
         let interop = self.inner.chains.interop().ok_or(QuoteError::MultichainDisabled)?;
-        interop.send_bundle(bundle).await?;
+        if self
+            .inner
+            .storage
+            .admit_submission(fingerprint, CallSubmission::Interop(&bundle))
+            .await?
+        {
+            interop
+                .send_bundle_with_status(BundleWithStatus { bundle, status: BundleStatus::Init });
+        }
 
         Ok(bundle_id)
     }
@@ -2394,7 +2436,7 @@ impl Relay {
                 signature.clone()
             };
 
-            self.prepare_tx(bundle_id, quote.clone(), capabilities.clone(), signature)
+            self.prepare_tx(quote.clone(), capabilities.clone(), signature)
                 .await
                 .map(|tx| (idx, tx))
                 .map_err(|e| RelayError::InternalError(e.into()))
@@ -2413,7 +2455,6 @@ impl Relay {
         if let Some(fee_payer_quote) = quotes.ty().fee_payer_quote.as_ref() {
             bundle.fee_payer_tx = Some(
                 self.prepare_tx(
-                    bundle_id,
                     (**fee_payer_quote).clone(),
                     Default::default(),
                     capabilities.fee_signature.clone(),

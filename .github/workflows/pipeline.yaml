@@ -1,0 +1,144 @@
+name: The pipeline
+
+on:
+  push:
+    branches: [develop]
+    tags: ['*']
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  validate:
+    name: Rust format, N02 storage and TLS
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SQLX_OFFLINE: 'true'
+      CARGO_TERM_COLOR: always
+    services:
+      postgres:
+        image: postgres:17.6
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci-only-password
+          POSTGRES_DB: relay_ci
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt
+      - name: Check formatting
+        run: cargo +nightly fmt --all --check
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check N02 admission, concurrency and migrations
+        env:
+          DATABASE_URL: postgres://postgres:ci-only-password@localhost:${{ job.services.postgres.ports['5432'] }}/relay_ci
+        run: |
+          cargo +stable test --locked --test tests storage::admission:: -- --include-ignored --test-threads=1
+
+      - name: Check TLS certificates, reconnect and N02 over TLS
+        run: python3 scripts/check-postgres-tls.py
+
+  docker:
+    needs: validate
+    # Pull requests build on disposable hosted runners; releases follow Tutellus's runner convention.
+    runs-on: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["self-hosted", "linux", "x64"]') }}
+    timeout-minutes: 120
+    env:
+      IMAGE: registry.jointheredpill.com/hw-relay
+    steps:
+      - name: Isolate Docker client configuration
+        run: echo "DOCKER_CONFIG=$RUNNER_TEMP/hw-relay-docker-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve image tag
+        id: image
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          publish=false
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/develop ]]; then
+            tag="${GITHUB_SHA:0:8}"
+            publish=true
+          elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+            publish=true
+          elif [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            tag="pr-${PR_NUMBER}-${GITHUB_SHA:0:8}"
+          else
+            echo '::error::Unsupported release event/ref'
+            exit 1
+          fi
+          if [[ ! "$tag" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
+            echo '::error::Git tag is not a valid Docker tag'
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          use: false
+
+      - name: Login to Registry JoinTheRedPill
+        if: steps.image.outputs.publish == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: registry.jointheredpill.com
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: ${{ steps.image.outputs.publish == 'true' }}
+          tags: ${{ env.IMAGE }}:${{ steps.image.outputs.tag }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.image.outputs.tag }}
+          cache-from: type=gha,scope=hw-relay-amd64
+          cache-to: type=gha,mode=max,scope=hw-relay-amd64
+
+      - name: Record published image
+        if: steps.image.outputs.publish == 'true'
+        env:
+          IMAGE_TAG: ${{ steps.image.outputs.tag }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo '### Relay image'
+            echo "Tag: \`$IMAGE:$IMAGE_TAG\`"
+            echo "Deploy: \`$IMAGE@$IMAGE_DIGEST\`"
+            echo "Commit: \`$GITHUB_SHA\`"
+          } >> "$GITHUB_STEP_SUMMARY"
