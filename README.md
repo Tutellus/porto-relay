@@ -126,7 +126,7 @@ chains:
         fee_token: true
         interop: true
 
-# For interop to work, a settler must be configured. This example uses the simple settler.
+For interop to work, a settler must be configured. This example uses the simple settler.
 interop:
   settler:
     wait_verification_timeout: 100000
